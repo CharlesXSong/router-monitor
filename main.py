@@ -68,6 +68,8 @@ POLL_SEC = 1.0            # 扫描间隔
 NAME_RETRY_SEC = 45.0     # 反查失败后的重试周期
 GHOST_SEC = 90.0          # 设备消失后保留"暂离"显示的时长(手机省电休眠会间歇不应答)
 NEW_SEC = 30.0            # 上线/回归 N 秒内按"新设备"置顶展示
+PCT_HOLD = 3.0            # 透明度读数调整后保持显示的时长
+PCT_FADE = 0.8            # 透明度读数渐隐时长
 UI_W = 352                # 基准宽度 (乘 zoom 后为实际宽度)
 MAX_ROWS = 20             # 展示上限(双列各半, 溢出先藏幽灵行)
 TWO_COL_MIN = 7           # 设备数达到此值自动切双列
@@ -90,6 +92,14 @@ DIM = "#4d7d90"
 AMBER = "#ffc14d"
 GRID = "#0b1e29"
 ROW_TINT = "#0b2230"
+
+
+def _mix(c1: str, c2: str, t: float) -> str:
+    """两色线性插值, t=0 -> c1, t=1 -> c2 (透明度读数渐隐用)"""
+    t = max(0.0, min(1.0, t))
+    p = lambda c: (int(c[1:3], 16), int(c[3:5], 16), int(c[5:7], 16))
+    a, b = p(c1), p(c2)
+    return "#%02x%02x%02x" % tuple(round(a[i] + (b[i] - a[i]) * t) for i in range(3))
 
 # ================= ARP 扫描 =================
 _iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
@@ -298,7 +308,7 @@ class Scanner(threading.Thread):
                 arp = scan_subnet(self.net)
                 arp.setdefault(self.me, self.mac)   # 本机永远在列
                 rows = self.build_rows(arp, time.time())
-                self.q.put(("ok", rows, time.strftime("%H:%M:%S"),
+                self.q.put(("ok", rows, time.strftime("%H:%M"),
                             str(self.net)))
             except Exception as e:
                 self.q.put(("err", str(e), "", ""))
@@ -316,7 +326,7 @@ class App:
         self.me = local_ip()
         self.gw = detect_gateway()
         self.rows = []
-        self.ts = "--:--:--"
+        self.ts = "--:--"
         self.net = ""
         self.opacity = 0.88
         self.z = 1.0               # 整体缩放
@@ -332,6 +342,8 @@ class App:
         self._fonts_z = None           # 字体仅在 zoom 变化时重配
         self._cursor = ""
         self._wheel_t = 0.0            # 上次滚轮时刻(手势识别用)
+        self._pct_t = 0.0              # 上次透明度调整时刻(0=读数隐藏)
+        self._pct_job = None
         self.on_quit = None
         self.load_cfg()
 
@@ -408,15 +420,46 @@ class App:
     def set_opacity(self, v):
         self.opacity = max(0.4, min(1.0, v))
         self.root.attributes("-alpha", self.opacity)
-        try:
-            self.c.itemconfigure("pct", text=f"{int(self.opacity * 100)}%")
-        except Exception:
-            pass
+        self._pct_t = time.time()      # 调整 -> 读数亮起, 每次调整重置计时
+        self._pct_refresh()
+        if self._pct_job is None:
+            self._pct_job = self.root.after(120, self._pct_tick)
         self._save_later()
 
     def set_opacity_async(self, v):
         """托盘线程安全入口"""
         self.root.after(0, lambda: self.set_opacity(v))
+
+    def _pct_alpha(self) -> float:
+        """读数可见度: 调整后满亮 PCT_HOLD, 再经 PCT_FADE 渐隐到 0"""
+        if self._pct_t <= 0:
+            return 0.0
+        age = time.time() - self._pct_t
+        if age >= PCT_HOLD + PCT_FADE:
+            return 0.0
+        if age <= PCT_HOLD:
+            return 1.0
+        return 1.0 - (age - PCT_HOLD) / PCT_FADE
+
+    def _pct_refresh(self):
+        """轻量刷新读数显隐/渐变(只 itemconfigure, 不触发全量重绘)"""
+        a = self._pct_alpha()
+        try:
+            if a <= 0:
+                self.c.itemconfigure("pct", state="hidden")
+            else:
+                self.c.itemconfigure("pct", state="normal",
+                                     text=f"{int(self.opacity * 100)}%",
+                                     fill=_mix(BG, DIM, a))
+        except Exception:
+            pass
+
+    def _pct_tick(self):
+        self._pct_job = None
+        self._pct_refresh()
+        a = self._pct_alpha()
+        if a > 0:                      # 渐隐中快步进, 满亮期慢巡查
+            self._pct_job = self.root.after(50 if a < 1 else 150, self._pct_tick)
 
     def _wheel(self, e):
         now = time.time()
@@ -642,9 +685,11 @@ class App:
         c.create_text(Z(26) + tw + Z(12), Z(23), text="路由设备监控", anchor="w",
                       font=self.f_cn, fill=DIM)
 
-        # --- 右上: 透明度 + 关闭 ---
+        # --- 右上: 透明度(调整后显示 3s, 渐隐) + 关闭 ---
+        a_pct = self._pct_alpha()
         c.create_text(W - Z(58), Z(22), text=f"{int(self.opacity * 100)}%",
-                      anchor="e", font=self.f_sub, fill=DIM, tags="pct")
+                      anchor="e", font=self.f_sub, fill=_mix(BG, DIM, a_pct),
+                      tags="pct", state="normal" if a_pct > 0 else "hidden")
         c.create_text(W - Z(26), Z(21), text="✕", anchor="c",
                       font=self.f_x, fill=AMBER)
 
