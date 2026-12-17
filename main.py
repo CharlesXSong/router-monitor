@@ -144,9 +144,9 @@ def get_arp_table() -> dict:
 def scan_subnet(net: ipaddress.IPv4Network) -> dict:
     """并发 SendARP 探活整段(持久线程池), 再读 ARP 表;
     有探测未完成时多等一小段并合并两次读表, 防止迟到应答被丢"""
-    me = local_ip()
+    skip = set(local_ip_all()) | {local_ip()}   # 本机各网卡 IP 都不探
     futs = [_sweep_exec.submit(send_arp, str(h))
-            for h in net.hosts() if str(h) != me]
+            for h in net.hosts() if str(h) not in skip]
     _done, pending = cf_wait(futs, timeout=4)
     table = get_arp_table()
     if pending:
@@ -155,8 +155,39 @@ def scan_subnet(net: ipaddress.IPv4Network) -> dict:
     return table
 
 
+def local_ip_all() -> list:
+    """本机所有 IPv4 地址(含各网卡)"""
+    out = set()
+    try:
+        out.update(socket.gethostbyname_ex(socket.gethostname())[2])
+    except Exception:
+        pass
+    if not out:
+        try:
+            for res in socket.getaddrinfo(socket.gethostname(), None,
+                                          socket.AF_INET):
+                out.add(res[4][0])
+        except Exception:
+            pass
+    return sorted(out)
+
+
 def local_ip() -> str:
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    """取局域网本机 IP: 向网关方向 connect, 让路由选中局域网那块网卡。
+    代理 TUN/VPN 下 UDP 探出口(8.8.8.8)拿到的是虚拟网卡 IP, 不能用它定位局域网。"""
+    gw = detect_gateway()
+    if gw:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect((gw, 80))
+            ip = s.getsockname()[0]
+            if not ip.startswith("127."):
+                return ip
+        except OSError:
+            pass
+        finally:
+            s.close()
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)   # 兜底: UDP 探出口
     try:
         s.connect(("8.8.8.8", 80))
         return s.getsockname()[0]
@@ -167,14 +198,24 @@ def local_ip() -> str:
 
 
 def detect_subnet() -> ipaddress.IPv4Network:
+    """网段 = 默认网关 /24 (代理/VPN 下出口 IP 是虚拟网卡, 不能用它推网段)"""
+    gw = detect_gateway()
+    if gw:
+        return ipaddress.ip_network(gw + "/24", strict=False)
     ip = local_ip()
     if ip.startswith("169.254."):
         ip = "192.168.31.1"  # 退路: 小米路由器网段
     return ipaddress.ip_network(ip + "/24", strict=False)
 
 
+_gw_cache = None   # 网关探测结果缓存(local_ip 每轮都会调, 只缓存成功值)
+
+
 def detect_gateway() -> str:
-    """默认网关(路由器自身)——不算'已连接设备'"""
+    """默认网关(路由器自身)——不算'已连接设备'。结果缓存避免每轮跑 route print"""
+    global _gw_cache
+    if _gw_cache:
+        return _gw_cache
     try:
         out = subprocess.run(["route", "print", "-4"], capture_output=True,
                             encoding="gbk", errors="ignore",
@@ -183,7 +224,8 @@ def detect_gateway() -> str:
             p = line.split()
             if len(p) >= 3 and p[0] == "0.0.0.0" and p[1] == "0.0.0.0":
                 if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", p[2]):
-                    return p[2]
+                    _gw_cache = p[2]
+                    return _gw_cache
     except Exception:
         pass
     return ""
@@ -276,6 +318,7 @@ class Scanner(threading.Thread):
                 del self.seen[ip]
         request_names(self.seen.keys())
         names = cached_names(self.seen.keys())
+        others = set(local_ip_all()) - {self.me}   # 同机其他网卡 IP, 不重复展示
 
         def _key(ip):
             info = self.seen[ip]
@@ -289,6 +332,8 @@ class Scanner(threading.Thread):
 
         rows = []
         for ip in sorted(self.seen, key=_key):
+            if ip in others:
+                continue
             info = self.seen[ip]
             nm = names.get(ip, "")
             if ip == self.me:
