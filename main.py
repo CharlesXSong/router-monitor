@@ -67,8 +67,10 @@ import tkinter.font as tkfont
 POLL_SEC = 1.0            # 扫描间隔
 NAME_RETRY_SEC = 45.0     # 反查失败后的重试周期
 GHOST_SEC = 90.0          # 设备消失后保留"暂离"显示的时长(手机省电休眠会间歇不应答)
+NEW_SEC = 30.0            # 上线/回归 N 秒内按"新设备"置顶展示
 UI_W = 352                # 基准宽度 (乘 zoom 后为实际宽度)
-MAX_ROWS = 10
+MAX_ROWS = 20             # 展示上限(双列各半, 溢出先藏幽灵行)
+TWO_COL_MIN = 7           # 设备数达到此值自动切双列
 ROW_H = 24
 Z_MIN, Z_MAX = 0.70, 2.00
 CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
@@ -247,20 +249,36 @@ class Scanner(threading.Thread):
         self.seen = {}     # ip -> {"mac", "last", "self"}  幽灵机制的记忆
 
     def build_rows(self, arp: dict, now: float) -> list:
-        """组装行: 在线设备 + 消失未满 GHOST_SEC 的'幽灵'行(标 ghost)"""
+        """组装行: 在线设备 + 消失未满 GHOST_SEC 的'幽灵'行(标 ghost)
+        排序: 本机 > 新上线/回归 > 在线(近上线在前, IP 兜底) > 幽灵垫底(近者在前)
+        —— 截断 MAX_ROWS 时先藏幽灵, 在线设备永远露着"""
         for ip, mac in arp.items():
-            self.seen[ip] = {"mac": mac, "last": now, "self": ip == self.me}
+            prev = self.seen.get(ip)
+            # 新上线或从暂离回归(断档 > 10s) -> 重新计"新设备"时钟
+            if prev is None or now - prev["last"] > 10.0:
+                first = now
+            else:
+                first = prev.get("first", now)
+            self.seen[ip] = {"mac": mac, "last": now, "first": first,
+                             "self": ip == self.me}
         for ip in list(self.seen):                  # 清理超龄幽灵
             if ip not in arp and now - self.seen[ip]["last"] > GHOST_SEC:
                 del self.seen[ip]
         request_names(self.seen.keys())
         names = cached_names(self.seen.keys())
+
+        def _key(ip):
+            info = self.seen[ip]
+            ipn = tuple(int(p) for p in ip.split("."))
+            if ip == self.me:
+                return (0, 0, 0, ipn)
+            if ip not in arp:                       # 幽灵垫底, 最近还在线的靠前
+                return (2, 0, -info["last"], ipn)
+            is_new = 0 if now - info.get("first", info["last"]) < NEW_SEC else 1
+            return (1, is_new, -info.get("first", info["last"]), ipn)
+
         rows = []
-        order = sorted(self.seen, key=lambda x: list(map(int, x.split("."))))
-        if self.me in self.seen:                    # 本机置顶
-            order.remove(self.me)
-            order.insert(0, self.me)
-        for ip in order:
+        for ip in sorted(self.seen, key=_key):
             info = self.seen[ip]
             nm = names.get(ip, "")
             if ip == self.me:
@@ -579,10 +597,15 @@ class App:
                 w += 8 * z + self.f_cn_s.measure("暂离")
             name_w = max(name_w, w)
         ip_x = Z(44) + name_w + Z(20)
-        W = max(Z(UI_W), int(ip_x + ip_w + Z(26)))
+        col_w = int(ip_x + ip_w + Z(26))
+
+        # 设备多时切双列(列优先填充: 高优先级在左列), 窗口不再随设备数拉长
+        two = len(show) >= TWO_COL_MIN
+        col_n = (len(show) + 1) // 2 if two else len(show)
+        W = max(Z(UI_W), col_w * 2) if two else max(Z(UI_W), col_w)
 
         rows_top = Z(76)
-        n_lines = len(show) + (1 if more > 0 else 0)
+        n_lines = col_n + (1 if more > 0 else 0)
         rows_end = rows_top + int(n_lines * ROW_H * z)
         H = max(Z(120), rows_end + Z(16))
 
@@ -639,34 +662,43 @@ class App:
         c.create_line(Z(24), Z(60), W - Z(24), Z(60), fill=GRID,
                       dash=(4, 4), width=1)
 
-        # --- 设备行 ---
+        # --- 双列分隔线 ---
+        if two:
+            c.create_line(col_w, rows_top - Z(4), col_w,
+                          rows_top + int(col_n * ROW_H * z),
+                          fill=GRID, dash=(3, 5), width=1)
+
+        # --- 设备行 (列优先填充: 左列放完再放右列) ---
         now = time.time()
-        y = rows_top
         row_h = int(ROW_H * z)
-        for r in show:
+        for i, r in enumerate(show):
+            x0 = 0 if i < col_n else col_w
+            y = rows_top + (i if i < col_n else i - col_n) * row_h
             is_self = r["self"]
             is_ghost = r.get("ghost")
             flashed = (not is_ghost) and now - self.flash.get(r["ip"], 0) < 3.0
             led = AMBER if (is_self or flashed) else (CYAN_D if is_ghost else CYAN)
             if is_self:
-                c.create_rectangle(Z(20), y - Z(11), W - Z(20), y + Z(11),
+                rgt = (x0 + col_w - Z(20)) if two else (W - Z(20))
+                c.create_rectangle(x0 + Z(20), y - Z(11), rgt, y + Z(11),
                                    fill=ROW_TINT, outline="")
-            c.create_oval(Z(28), y - Z(3), Z(35), y + Z(4), fill=led, outline="")
+            c.create_oval(x0 + Z(28), y - Z(3), x0 + Z(35), y + Z(4),
+                          fill=led, outline="")
             nm = r["name"][:18]
-            c.create_text(Z(44), y, text=nm, anchor="w", font=self.f_row,
+            c.create_text(x0 + Z(44), y, text=nm, anchor="w", font=self.f_row,
                           fill=AMBER if is_self else (DIM if is_ghost else TEXT))
             bw = self.f_row.measure(nm) if (is_self or is_ghost) else 0
             if is_self:
-                c.create_text(Z(44) + bw + Z(8), y, text="本机", anchor="w",
+                c.create_text(x0 + Z(44) + bw + Z(8), y, text="本机", anchor="w",
                               font=self.f_cn_s, fill=AMBER)
             elif is_ghost:
-                c.create_text(Z(44) + bw + Z(8), y, text="暂离", anchor="w",
+                c.create_text(x0 + Z(44) + bw + Z(8), y, text="暂离", anchor="w",
                               font=self.f_cn_s, fill=DIM)
-            c.create_text(ip_x, y, text=r["ip"], anchor="w",
+            c.create_text(x0 + ip_x, y, text=r["ip"], anchor="w",
                           font=self.f_ip, fill=CYAN_D if is_ghost else DIM)
-            y += row_h
 
         if more > 0:
+            y = rows_top + int(col_n * ROW_H * z)
             c.create_text(Z(44), y, text=f"+{more} 台 …", anchor="w",
                           font=self.f_cn, fill=DIM)
 
