@@ -1,0 +1,12 @@
+# 用户本地状态 (透明度/缩放/窗口位置)
+config.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.uv-cache/
+
+# 调试产物
+_*.png
+*.log
